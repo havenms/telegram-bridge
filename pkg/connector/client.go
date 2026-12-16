@@ -667,6 +667,8 @@ func (tc *TelegramClient) runInBackground(ctx context.Context) {
 			}()
 		}
 		log.Info().Msg("Client running, starting updates")
+		// CommSync: ask for the difference on a slow timer too (commsync.go).
+		go commSyncSafetyCatchUp(ctx, tc.updatesManager, CommSyncSafetyInterval)
 		err := tc.updatesManager.Run(ctx, tc.client.API(), tc.telegramUserID, updates.AuthOptions{
 			IsBot: tc.metadata.IsBot,
 		})
