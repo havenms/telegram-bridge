@@ -159,6 +159,10 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 			ownPL = anyonePowerLevel
 		}
 	case *tg.Channel:
+		// CommSync: no portal for a broadcast channel or a forum (commsync.go).
+		if err := commSyncSkipChannel(chat); err != nil {
+			return nil, nil, err
+		}
 		mfm.Input = chat.AsInput()
 		mfm.IsBroadcast = chat.Broadcast
 		info.Name = &chat.Title
