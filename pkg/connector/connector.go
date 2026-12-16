@@ -43,12 +43,16 @@ func (tc *TelegramConnector) Init(bridge *bridgev2.Bridge) {
 	tc.Store = store.NewStore(bridge.DB.Database, dbutil.ZeroLogger(bridge.Log.With().Str("db_section", "telegram").Logger()))
 	tc.Bridge = bridge
 	tc.Bridge.Commands.(*commands.Processor).AddHandlers(cmdSyncChats, cmdEmojiPack, cmdUpgrade, cmdJoin)
+	// CommSync: the forced settings (commsync.go).
+	commSyncInit(bridge)
 }
 
 func (tc *TelegramConnector) Start(ctx context.Context) error {
 	if err := tc.validateProxyConfig(); err != nil {
 		return err
 	}
+	// CommSync: the direct-chat route and the send check (commsync.go).
+	commSyncStart(tc.Bridge)
 	return tc.Store.Upgrade(ctx)
 }
 
