@@ -325,6 +325,20 @@ func (bl *baseLogin) finalizeLogin(
 			return nil, loginRespError(ctx, fmt.Errorf("failed to get self: %w", err))
 		}
 	}
+	userLoginID := ids.MakeUserLoginID(self.ID)
+	// CommSync: one Telegram account belongs to one Matrix user. A second
+	// sign-in from another user is refused, and the Telegram session that
+	// this sign-in just made is signed out, so no session stays behind.
+	if inUse, err := commSyncLoginInUse(ctx, bl.main.Bridge, userLoginID, bl.user.MXID); err != nil {
+		bl.Cancel()
+		return nil, fmt.Errorf("failed to check for an existing login: %w", err)
+	} else if inUse {
+		if _, err := bl.client.API().AuthLogOut(ctx); err != nil {
+			zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to sign out the Telegram session of a refused sign-in")
+		}
+		bl.Cancel()
+		return nil, ErrLoginInUse
+	}
 	bl.Cancel()
 	if metadata == nil {
 		metadata = &UserLoginMetadata{}
@@ -332,14 +346,14 @@ func (bl *baseLogin) finalizeLogin(
 	metadata.Session = bl.session
 	metadata.LoginMethod = bl.flowID
 	profile, name := bl.main.userToRemoteProfile(self, nil, nil)
-	userLoginID := ids.MakeUserLoginID(self.ID)
 	ul, err := bl.user.NewLogin(ctx, &database.UserLogin{
 		ID:            userLoginID,
 		Metadata:      metadata,
 		RemoteProfile: profile,
 		RemoteName:    name,
 	}, &bridgev2.NewLoginParams{
-		DeleteOnConflict: true,
+		// CommSync: never take a login away from another user (see above).
+		DeleteOnConflict: false,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to save new login: %w", err)
