@@ -45,6 +45,15 @@ package connector
 //     (updates.getDifference, then updates.getChannelDifference per
 //     channel). A login also asks once every 30 minutes (the safety timer
 //     below), even when updates keep coming.
+//   - A failure to put an event in its room is retried (commSyncRetryQueue)
+//     for up to 10 minutes, so a homeserver restart loses nothing. After
+//     that, a channel keeps its pts and asks again later
+//     (pkg/gotd/telegram/updates/commsync_catchup.go). A failure on the
+//     common state stops the client, as upstream does, and the client
+//     connects again after a minute (commSyncReconnect).
+//   - An update in a broadcast channel or a forum is dropped before the
+//     bridge sees it (commSyncSkipUpdate), so it never fails a portal
+//     creation and never holds back the pts of that channel.
 
 import (
 	"context"
@@ -63,7 +72,9 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram/auth"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/tgerr"
 )
 
 const (
@@ -180,6 +191,106 @@ func commSyncSkipChannel(channel *tg.Channel) error {
 	return nil
 }
 
+// commSyncSkipUpdate is true for an update in a channel that gets no portal
+// (commSyncSkipChannel). The update's own entities name the channel, so the
+// check costs no request. An update whose channel is not in the entities
+// goes on; a portal creation for it then fails with errCommSyncSkippedChat,
+// and commSyncRetryQueue drops it.
+func commSyncSkipUpdate(e tg.Entities, upd tg.UpdateClass) bool {
+	channelID, _, _, ok, err := tg.IsChannelPtsUpdate(upd)
+	if err != nil || !ok {
+		return false
+	}
+	channel, found := e.Channels[channelID]
+	return found && commSyncSkipChannel(channel) != nil
+}
+
+// commSyncQueueRetry is how commSyncRetryQueue waits: the first wait, the
+// longest wait, and the time after which it stops.
+type commSyncQueueRetry struct {
+	first, max, total time.Duration
+}
+
+// CommSyncQueueRetry retries for 10 minutes: long enough for a homeserver
+// restart or a deploy.
+var CommSyncQueueRetry = commSyncQueueRetry{first: time.Second, max: time.Minute, total: 10 * time.Minute}
+
+// commSyncRetryQueue runs the handler of one Telegram update. With
+// bridge.portal_event_buffer: 0, a failure to put an event in its room (the
+// homeserver is down, a room creation failed) comes back here as
+// ErrFailToQueueEvent. Such a failure is retried with a growing wait until
+// it works, `total` ends, or ctx ends. Then the error goes to the updates
+// manager, which keeps the watermark. A skipped chat is not a failure.
+// Every other error goes back at once.
+//
+// A retry is safe: bridgev2 drops a message whose remote ID it already has.
+func commSyncRetryQueue(ctx context.Context, retry commSyncQueueRetry, run func() error) error {
+	deadline := time.Now().Add(retry.total)
+	wait := retry.first
+	for {
+		err := run()
+		if err == nil || errors.Is(err, errCommSyncSkippedChat) {
+			return nil
+		}
+		if !commSyncRetryable(err) || time.Now().Add(wait).After(deadline) {
+			return err
+		}
+		zerolog.Ctx(ctx).Warn().Err(err).Dur("retry_in", wait).Msg("CommSync: the bridge could not handle a Telegram update; trying again")
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, retry.max)
+	}
+}
+
+// commSyncRetryable is true for a failure to put an event in its room that
+// a new try can fix. A chat whose info Telegram did not give, a Telegram
+// refusal (4xx, not a flood wait), and a lost session are not retried:
+// runWithStuckCheck drops the first two as upstream does.
+func commSyncRetryable(err error) bool {
+	if !errors.Is(err, ErrFailToQueueEvent) || errors.Is(err, ErrChatInfoUnavailable) || auth.IsUnauthorized(err) {
+		return false
+	}
+	if tgErr, ok := tgerr.As(err); ok && tgErr.Code >= 400 && tgErr.Code < 500 && tgErr.Code != 420 {
+		return false
+	}
+	return true
+}
+
+// CommSyncReconnectDelay is how long a stopped client waits before it
+// connects again.
+const CommSyncReconnectDelay = time.Minute
+
+// commSyncShouldReconnect is false for an error that a new connection
+// cannot fix: the session is gone, and the person must sign in again.
+func commSyncShouldReconnect(err error) bool {
+	if err == nil {
+		return true
+	}
+	return !errors.Is(err, ErrNoAuthKey) &&
+		!auth.IsUnauthorized(err) &&
+		!tgerr.Is(err, "AUTH_KEY_UNREGISTERED", "SESSION_EXPIRED", "SESSION_REVOKED", "USER_DEACTIVATED", "USER_DEACTIVATED_BAN")
+}
+
+// commSyncReconnect connects the client again after it stopped by itself.
+// Upstream leaves a stopped client down until the bridge restarts. ctx is
+// the context of the stopped client: a Disconnect cancels it, and then
+// nothing connects.
+func (tc *TelegramClient) commSyncReconnect(ctx context.Context, err error) {
+	if !commSyncShouldReconnect(err) {
+		return
+	}
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(CommSyncReconnectDelay):
+	}
+	zerolog.Ctx(ctx).Info().Msg("CommSync: connecting the Telegram client again after it stopped")
+	tc.Connect(context.WithoutCancel(ctx))
+}
+
 // loginOwner is the part of the bridge that the login check reads.
 type loginOwner interface {
 	GetExistingUserLoginByID(ctx context.Context, id networkid.UserLoginID) (*bridgev2.UserLogin, error)
@@ -290,17 +401,19 @@ func handleCommSyncMessage(prov *matrix.ProvisioningAPI, store commSyncMessageSt
 // minutes and on every new session; this timer also covers a busy login.
 const CommSyncSafetyInterval = 30 * time.Minute
 
-// commSyncUpdatesHandler is the part of the updates manager that the
-// safety timer uses.
-type commSyncUpdatesHandler interface {
-	Handle(ctx context.Context, u tg.UpdatesClass) error
+// commSyncCatchUpper is the part of the updates manager that the safety
+// timer uses.
+type commSyncCatchUpper interface {
+	CatchUp() bool
 }
 
-// commSyncSafetyCatchUp asks for the difference every `every` until ctx
-// ends. updatesTooLong makes the manager call updates.getDifference from the
-// stored state, and the channel difference of each known channel. A failure
-// is logged; the next tick tries again.
-func commSyncSafetyCatchUp(ctx context.Context, h commSyncUpdatesHandler, every time.Duration) {
+// commSyncSafetyCatchUp asks for a catch-up every `every` until ctx ends.
+// The manager then calls updates.getDifference from the stored state, and
+// updates.getChannelDifference for each known channel, inside its own loops
+// (pkg/gotd/telegram/updates/commsync_catchup.go). A failed catch-up is
+// logged there, the same as a failed idle timer, and never stops the
+// manager. The next tick tries again.
+func commSyncSafetyCatchUp(ctx context.Context, m commSyncCatchUpper, every time.Duration) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
@@ -308,8 +421,8 @@ func commSyncSafetyCatchUp(ctx context.Context, h commSyncUpdatesHandler, every 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := h.Handle(ctx, &tg.UpdatesTooLong{}); err != nil && ctx.Err() == nil {
-				zerolog.Ctx(ctx).Warn().Err(err).Msg("CommSync safety catch-up failed")
+			if !m.CatchUp() && ctx.Err() == nil {
+				zerolog.Ctx(ctx).Debug().Msg("CommSync safety catch-up skipped: the updates manager does not run")
 			}
 		}
 	}

@@ -684,9 +684,13 @@ func (tc *TelegramClient) runInBackground(ctx context.Context) {
 	if err != nil {
 		log.Err(err).AnErr("ctx_err", ctx.Err()).Msg("Client exited with error")
 		tc.sendBadCredentialsOrUnknownError(err)
+		// CommSync: connect again after a minute (commsync.go).
+		go tc.commSyncReconnect(ctx, err)
 	} else if ctx.Err() == nil {
 		log.Warn().Msg("Client exited unexpectedly")
 		tc.sendBadCredentialsOrUnknownError(fmt.Errorf("unexpectedly disconnected from Telegram"))
+		// CommSync: connect again after a minute (commsync.go).
+		go tc.commSyncReconnect(ctx, nil)
 	} else {
 		log.Debug().AnErr("ctx_err", ctx.Err()).Msg("Client exited without error")
 	}

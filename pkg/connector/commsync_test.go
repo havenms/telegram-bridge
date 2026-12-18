@@ -19,6 +19,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -33,6 +34,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/tgerr"
 )
 
 func TestForceMessageStatusEvents(t *testing.T) {
@@ -236,28 +238,26 @@ func TestCommSyncMessageRouteNeedsAnEventID(t *testing.T) {
 	}
 }
 
-type fakeUpdatesHandler struct{ got chan tg.UpdatesClass }
+type fakeCatchUpper struct{ got chan struct{} }
 
-func (f *fakeUpdatesHandler) Handle(_ context.Context, u tg.UpdatesClass) error {
-	f.got <- u
-	return nil
+func (f *fakeCatchUpper) CatchUp() bool {
+	f.got <- struct{}{}
+	return true
 }
 
-func TestCommSyncSafetyCatchUpAsksForTheDifference(t *testing.T) {
-	h := &fakeUpdatesHandler{got: make(chan tg.UpdatesClass, 4)}
+func TestCommSyncSafetyCatchUpAsksForACatchUp(t *testing.T) {
+	m := &fakeCatchUpper{got: make(chan struct{}, 4)}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		commSyncSafetyCatchUp(ctx, h, 10*time.Millisecond)
+		commSyncSafetyCatchUp(ctx, m, 10*time.Millisecond)
 		close(done)
 	}()
 	for i := 0; i < 2; i++ {
 		select {
-		case u := <-h.got:
-			_, ok := u.(*tg.UpdatesTooLong)
-			assert.True(t, ok, "the timer must send updatesTooLong")
+		case <-m.got:
 		case <-time.After(2 * time.Second):
-			t.Fatal("the safety timer did not ask for the difference")
+			t.Fatal("the safety timer did not ask for a catch-up")
 		}
 	}
 	cancel()
@@ -266,4 +266,99 @@ func TestCommSyncSafetyCatchUpAsksForTheDifference(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the safety timer did not stop with its context")
 	}
+}
+
+func TestCommSyncSkipUpdate(t *testing.T) {
+	post := func(channelID int64) tg.UpdateClass {
+		return &tg.UpdateNewChannelMessage{
+			Message:  &tg.Message{ID: 1, PeerID: &tg.PeerChannel{ChannelID: channelID}},
+			Pts:      2,
+			PtsCount: 1,
+		}
+	}
+	e := tg.Entities{Channels: map[int64]*tg.Channel{
+		1: {ID: 1, Broadcast: true},
+		2: {ID: 2, Forum: true, Megagroup: true},
+		3: {ID: 3, Megagroup: true},
+	}}
+	assert.True(t, commSyncSkipUpdate(e, post(1)), "a broadcast channel post")
+	assert.True(t, commSyncSkipUpdate(e, post(2)), "a forum message")
+	assert.False(t, commSyncSkipUpdate(e, post(3)), "a supergroup message")
+	assert.False(t, commSyncSkipUpdate(e, post(4)), "a channel that is not in the entities")
+	assert.False(t, commSyncSkipUpdate(e, &tg.UpdateNewMessage{
+		Message: &tg.Message{ID: 1, PeerID: &tg.PeerUser{UserID: 7}}, Pts: 2, PtsCount: 1,
+	}), "a direct message")
+}
+
+var fastRetry = commSyncQueueRetry{first: time.Millisecond, max: 4 * time.Millisecond, total: time.Second}
+
+func queueFailure(cause error) error {
+	return resultToError(bridgev2.EventHandlingResultFailed.WithError(cause))
+}
+
+func TestCommSyncRetryQueue(t *testing.T) {
+	t.Run("retries a failure to queue until it works", func(t *testing.T) {
+		calls := 0
+		err := commSyncRetryQueue(context.Background(), fastRetry, func() error {
+			calls++
+			if calls < 3 {
+				return queueFailure(errors.New("the homeserver is down"))
+			}
+			return nil
+		})
+		assert.NoError(t, err)
+		assert.Equal(t, 3, calls)
+	})
+	t.Run("drops a skipped chat with no retry", func(t *testing.T) {
+		calls := 0
+		err := commSyncRetryQueue(context.Background(), fastRetry, func() error {
+			calls++
+			return queueFailure(errCommSyncSkippedChat)
+		})
+		assert.NoError(t, err)
+		assert.Equal(t, 1, calls)
+	})
+	t.Run("returns other errors at once", func(t *testing.T) {
+		for _, cause := range []error{
+			errors.New("not a queue failure"),
+			queueFailure(fmt.Errorf("%w: gone", ErrChatInfoUnavailable)),
+			queueFailure(tgerr.New(400, "CHANNEL_PRIVATE")),
+		} {
+			calls := 0
+			err := commSyncRetryQueue(context.Background(), fastRetry, func() error {
+				calls++
+				return cause
+			})
+			assert.Error(t, err)
+			assert.Equal(t, 1, calls, cause.Error())
+		}
+	})
+	t.Run("gives up after the total time, and keeps the error", func(t *testing.T) {
+		calls := 0
+		err := commSyncRetryQueue(context.Background(), commSyncQueueRetry{first: time.Millisecond, max: time.Millisecond, total: 20 * time.Millisecond}, func() error {
+			calls++
+			return queueFailure(errors.New("the homeserver is down"))
+		})
+		assert.ErrorIs(t, err, ErrFailToQueueEvent)
+		assert.Greater(t, calls, 1)
+	})
+	t.Run("stops with its context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		calls := 0
+		err := commSyncRetryQueue(ctx, commSyncQueueRetry{first: time.Hour, max: time.Hour, total: 2 * time.Hour}, func() error {
+			calls++
+			return queueFailure(errors.New("the homeserver is down"))
+		})
+		assert.ErrorIs(t, err, ErrFailToQueueEvent)
+		assert.Equal(t, 1, calls)
+	})
+}
+
+func TestCommSyncShouldReconnect(t *testing.T) {
+	assert.True(t, commSyncShouldReconnect(nil))
+	assert.True(t, commSyncShouldReconnect(errors.New("handleUpdates for external queue failed")))
+	assert.False(t, commSyncShouldReconnect(ErrNoAuthKey))
+	assert.False(t, commSyncShouldReconnect(tgerr.New(401, "AUTH_KEY_UNREGISTERED")))
+	assert.False(t, commSyncShouldReconnect(tgerr.New(406, "SESSION_REVOKED")))
 }

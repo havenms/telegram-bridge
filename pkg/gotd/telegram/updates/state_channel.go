@@ -26,6 +26,8 @@ type channelState struct {
 	updates chan channelUpdate
 	// Channel to pass diff.OtherUpdates into *internalState.
 	out chan<- tracedUpdate
+	// CommSync: a catch-up that Manager.CatchUp asked for (commsync_catchup.go).
+	catchUp chan struct{}
 
 	// Channel internalState.
 	pts         *sequenceBox
@@ -69,6 +71,7 @@ func newChannelState(ctx context.Context, cfg channelStateConfig) *channelState 
 	state := &channelState{
 		updates: make(chan channelUpdate, 10),
 		out:     cfg.Out,
+		catchUp: make(chan struct{}, 1),
 
 		idleTimeout: time.NewTimer(channelIdleTimeout()),
 
@@ -137,6 +140,10 @@ func (s *channelState) Run(ctx context.Context, resync bool) error {
 			return s.runCtx.Err()
 		case <-s.idleTimeout.C:
 			s.log.Debug("Idle timeout")
+			s.resetIdleTimer()
+			s.getDifferenceLogger(s.runCtx)
+		case <-s.catchUp:
+			s.log.Debug("CommSync catch-up")
 			s.resetIdleTimer()
 			s.getDifferenceLogger(s.runCtx)
 		}
@@ -208,8 +215,13 @@ func (s *channelState) applyPts(ctx context.Context, state int, updates []update
 		Users:   ents.Users,
 		Chats:   ents.Chats,
 	}); err != nil {
+		// CommSync: keep the channel pts where it is, so the next channel
+		// difference fetches these updates again. Upstream returned nil
+		// here, and the sequence box then moved the pts past updates that
+		// never reached the room (commsync_catchup.go).
 		s.log.Error("Handle update error (applyPts)", zap.Error(err))
-		return nil
+		_ = s.pts.gapTimeout.Reset(commSyncApplyRetryDelay)
+		return err
 	}
 
 	if err := s.storage.SetChannelPts(ctx, s.selfID, s.channelID, state); err != nil {

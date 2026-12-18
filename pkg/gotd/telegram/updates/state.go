@@ -43,6 +43,9 @@ type internalState struct {
 	// during updates.getChannelDifference.
 	internalQueue chan tracedUpdate
 
+	// CommSync: a catch-up that Manager.CatchUp asked for (commsync_catchup.go).
+	catchUp chan struct{}
+
 	// Common internalState.
 	pts, qts, seq *sequenceBox
 	date          int
@@ -93,6 +96,7 @@ func newState(ctx context.Context, cfg stateConfig) *internalState {
 	s := &internalState{
 		externalQueue: make(chan tracedUpdate, 10),
 		internalQueue: make(chan tracedUpdate, 10),
+		catchUp:       make(chan struct{}, 1),
 
 		date:        cfg.State.Date,
 		idleTimeout: time.NewTimer(idleTimeout),
@@ -218,6 +222,9 @@ func (s *internalState) Run(ctx context.Context) error {
 		case <-s.idleTimeout.C:
 			s.log.Debug("Idle timeout")
 			err = s.getDifferenceLogger(ctx)
+		case <-s.catchUp:
+			s.log.Debug("CommSync catch-up")
+			err = s.runCatchUp(ctx)
 		}
 		if err != nil {
 			return fmt.Errorf("fatal error from timeout getDifference: %w", err)

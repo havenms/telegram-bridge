@@ -993,8 +993,15 @@ func (tc *TelegramClient) dispatchUpdates(ctx context.Context, updates tg.Update
 }
 
 func (tc *TelegramClient) onUpdateWrapper(ctx context.Context, e tg.Entities, upd tg.UpdateClass) error {
+	// CommSync: drop an update of a skipped chat, and retry a failure to put
+	// an event in its room (commsync.go).
+	if commSyncSkipUpdate(e, upd) {
+		return nil
+	}
 	return tc.runWithStuckCheck(ctx, func() error {
-		return tc.onUpdate(ctx, e, upd)
+		return commSyncRetryQueue(ctx, CommSyncQueueRetry, func() error {
+			return tc.onUpdate(ctx, e, upd)
+		})
 	})
 }
 
