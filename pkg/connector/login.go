@@ -330,6 +330,11 @@ func (bl *baseLogin) finalizeLogin(
 	// sign-in from another user is refused, and the Telegram session that
 	// this sign-in just made is signed out, so no session stays behind.
 	if inUse, err := commSyncLoginInUse(ctx, bl.main.Bridge, userLoginID, bl.user.MXID); err != nil {
+		// The check failed, so this sign-in ends. Sign its new session
+		// out too, so no "CommSync" device stays behind with no login.
+		if _, logoutErr := bl.client.API().AuthLogOut(ctx); logoutErr != nil {
+			zerolog.Ctx(ctx).Warn().Err(logoutErr).Msg("Failed to sign out the Telegram session of a failed sign-in")
+		}
 		bl.Cancel()
 		return nil, fmt.Errorf("failed to check for an existing login: %w", err)
 	} else if inUse {
